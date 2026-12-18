@@ -1,0 +1,374 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,margin=18mm]{geometry}
+\usepackage{mathptmx}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{caption}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+
+\definecolor{primary}{RGB}{11,79,108}
+\definecolor{muted}{RGB}{85,95,105}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  citecolor=primary,
+  urlcolor=primary,
+  pdftitle={SpineKV: Cross-Layer Consensus KV-Cache Eviction Under Extreme Compression},
+  pdfauthor={Nagesh Wali}
+}
+
+\setlength{\parskip}{5pt plus 2pt minus 1pt}
+\setlength{\parindent}{0pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{muted}SpineKV: Cross-Layer Consensus KV-Cache Eviction Under Extreme Compression}
+\fancyhead[R]{\footnotesize\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{5pt}\noindent\colorbox{primary!8}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{3pt}\textbf{\color{primary}#1:}\hspace{0.4em}#2\vspace{3pt}%
+    }%
+  }\vspace{5pt}%
+}
+
+\title{\vspace{-12pt}\textbf{\Large SpineKV: Cross-Layer Consensus KV-Cache Eviction\\Under Extreme Compression}}
+\author{Nagesh Wali\\{\small Independent Researcher, Karnataka, India}}
+\date{\small December 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+\begin{abstract}
+Training-free post-prefill key-value (KV) cache eviction methods such as SnapKV and observation-window heavy-hitter policies score tokens independently inside each transformer layer and head. At moderate budgets (20\%--30\% KV), layer-local scoring retains most salient context, but under extreme compression (5\%--10\% KV, 10$\times$--20$\times$ post-prefill decoding KV memory reduction), noisy observation-window attention in shallow or specialized layers causes critical factual spans to be evicted before retrieval heads can use them. We introduce \textbf{SpineKV}, a training-free, post-prefill KV-cache eviction policy with fixed constants ($W=16$, $\beta=4.0$, $k=5$, $\lambda=1.0$) that couples two complementary scales: (1) sharp per-head unpooled observation attention ($z_u$) to preserve local syntax and attention sinks, and (2) a smooth cross-layer consensus signal ($c$) combining the all-layer mean and mid-depth donor profile of 5-token pooled, exponentially query-decayed attention. We also provide a drop-in, SDPA-compatible $\mathcal{O}(WL)$ observation-attention wrapper (\texttt{sdpa\_obs}) that avoids materializing the full $L \times L$ attention matrix. Discovered on \texttt{SmolLM2-360M-Instruct} and transferred \emph{zero-shot} without retuning to unseen \texttt{Qwen2.5-0.5B-Instruct} ($L \approx 500$, 20\% KV) and \texttt{Qwen2.5-1.5B-Instruct} ($\sim$2.1K--2.4K tokens, 20\%/10\%/5\% KV), SpineKV reaches \textbf{100.0\%} 3-needle All-3 Exact Match at 10\% KV on \texttt{Qwen2.5-1.5B} (vs.\ 66.7\% KeyDiff-SnapKV, two-sided $p=0.1250$; 50.0\% QD\_Pool5, $p=0.0312$; 41.7\% SnapKV, $p=0.0156$; 0.0\% H2O/H2O+Rec, $p=0.0005$) and \textbf{91.7\% recall / 75.0\% All-3 EM} at 5\% KV, where H2O, H2O+Rec, SnapKV, and KeyDiff-SnapKV all collapse to \textbf{0.0\% All-3 EM} ($p=0.0039$ for All-3 EM; $p=0.0005$ for Recall) and QD\_Pool5 drops to 55.6\% recall / 25.0\% All-3 EM ($p=0.0078$ / $p=0.0312$). Across 2,048-token real Wikipedia continuations, SpineKV preserves language-modeling perplexity at 10\% KV (8.509 vs.\ 8.459 Full-KV) and 5\% KV (8.633 vs.\ 8.653 SnapKV). We also document an explicit trade-off: at 5\% KV, concentrating budget on shared retrieval anchors lowers extractive Multi-Document WikiQA by 5.0--10.0 EM points and 2.3--4.0 F1 points relative to pooled layer-local baselines (60.0\% EM / 22.0\% F1 vs.\ 65.0\%--70.0\% EM / 24.3\%--26.0\% F1; two-sided $p \in [0.090, 1.000]$ at $n=20$), and single-factor ablations reveal how unpooled local scoring trades extractive QA for lower Wikipedia perplexity.
+\end{abstract}
+
+\section{Independent Layer Eviction Breaks Under Extreme Compression}
+
+Autoregressive inference with large language models (LLMs) is memory-bandwidth bound during decoding because every generated token reads the entire cached key-value (KV) state across all layers and heads. Training-free KV eviction methods compress the cache without retraining using distinct heuristics: StreamingLLM~\cite{xiao2024streamingllm} retains fixed positional attention sinks plus a sliding recent window; Heavy-Hitter Oracle (H2O)~\cite{zhang2023h2o} accumulates attention weights over past queries to retain heavy-hitter tokens alongside recent tokens; SnapKV~\cite{li2024snapkv} scores tokens post-prefill using pooled attention from a short observation window of the final $W$ prompt tokens; and KeyDiff~\cite{park2025keydiff} incorporates key-vector similarity/diversity to reduce redundancy.
+
+A shared structural assumption across observation-window H2O, SnapKV, and KeyDiff is \emph{layer-local token-score independence}: layer $l$ selects its retained KV indices solely from layer $l$'s own attention or key statistics. Recent budget-allocation methods—including PyramidKV~\cite{cai2024pyramidkv}, Ada-KV~\cite{feng2024adakv}, and CAKE~\cite{qin2025cake}—relax uniform cache sizing by reallocating \emph{how many} KV slots each layer or head receives based on depth or attention dispersion, but still score \emph{which} tokens survive inside each layer locally. In practice, retrieval and entity-routing circuits in transformer decoders emerge primarily in middle layers, whereas shallow and late layers frequently exhibit diffuse or syntax-dominated attention over the final $W$ prompt tokens. At moderate budgets (20\%--30\% KV), layer-local scoring retains enough tokens by chance that downstream retrieval succeeds. Under extreme compression (5\%--10\% KV), however, even a few layers evicting a factual span breaks multi-needle recall completely.
+
+SpineKV addresses this orthogonal axis: \emph{uniform-budget cross-layer token-score consensus}. Rather than changing per-layer capacities (which remains composable with SpineKV), SpineKV broadcasts a smooth cross-layer consensus profile—anchored by the all-layer mean and mid-depth donor layer—to protect factual spans across every layer while keeping an unpooled per-head local term for syntactic fluency.
+
+\takeaway{Core Finding}{Adding a training-free cross-layer consensus term (with fixed constants $W=16$, $\beta=4.0$, $k=5$, $\lambda=1.0$)—built from exponentially query-decayed, 5-token pooled attention averaged across all layers and the mid-depth donor layer—to unpooled per-head observation attention prevents multi-needle retrieval collapse at 5\%--10\% KV while preserving 2,048-token Wikipedia perplexity.}
+
+Our contributions are fourfold:
+\begin{enumerate}
+  \item \textbf{Dual-Scale Cross-Layer Eviction (\texttt{SpineKV}):} A concise, training-free post-prefill scoring rule combining unpooled per-head attention (for local syntax and sink fidelity) with pooled, query-decayed cross-layer consensus (for multi-token factual span protection across layers).
+  \item \textbf{SDPA-Compatible $\mathcal{O}(WL)$ Observation Capture:} A lightweight attention wrapper (\texttt{sdpa\_obs}) compatible with PyTorch Scaled Dot-Product Attention (SDPA) that computes exact post-RoPE observation probabilities only for the last $W=16$ queries, eliminating the $\mathcal{O}(L^2)$ memory bottleneck of \texttt{output\_attentions=True}.
+  \item \textbf{Zero-Shot Cross-Model Transfer:} Without modifying a single constant after discovery on \texttt{SmolLM2-360M-Instruct}, \texttt{SpineKV} transfers across model families, tokenizers, and GQA ratios to unseen \texttt{Qwen2.5-0.5B-Instruct} ($L \approx 500$, 20\% KV) and \texttt{Qwen2.5-1.5B-Instruct} ($\sim$2.1K--2.4K tokens, 20\%/10\%/5\% KV).
+  \item \textbf{Rigorous Statistics, Ablations, and Trade-Off Characterization:} We report unclamped two-sided paired sign-flip tests across all five metrics, four unconfounded single-factor ablations at 5\% KV, recent-window survival rates, end-to-end timing breakdowns, and full disclosure of the 5\% KV Multi-Document WikiQA EM/F1 trade-off.
+\end{enumerate}
+
+\section{Cross-Layer Consensus KV Eviction (SpineKV)}
+
+Consider a decoder-only transformer with $N_L$ layers, $H_q$ query heads, $H_{\text{kv}}$ key-value heads (GQA group size $g = H_q / H_{\text{kv}}$), head dimension $D$, prompt length $L$, and observation window $W=16$. Let $\mathcal{G}_h = \{hg, hg+1, \dots, (h+1)g-1\}$ denote the set of query head indices sharing KV head $h \in \{0,\dots,H_{\text{kv}}-1\}$, and let $P^{(l)} \in \mathbb{R}^{H_q \times W \times L}$ denote the post-RoPE, causally masked softmax attention probabilities of the last $W$ prompt queries (indexed $w \in \{0,\dots,W-1\}$, corresponding to prompt positions $L-W+w$) attending to all $L$ keys in layer $l \in \{0,\dots,N_L-1\}$.
+
+\subsection{Dual-Scale Per-Head and Cross-Layer Scoring}
+
+For each layer $l$ and KV head $h$, we compute two complementary summaries over $w \in \{0,\dots,W-1\}$:
+
+\textbf{1. Sharp Per-Head Local Importance ($z_u$).} Uniformly averaging attention over the observation window and over the $g$ grouped query heads yields the raw observation-window attention profile:
+\begin{equation}
+  r_{l,h}(t) = \frac{1}{gW}\sum_{q \in \mathcal{G}_h}\sum_{w=0}^{W-1} P^{(l)}_{q,w,t}, \qquad
+  z_u^{(l,h)}(t) = \frac{r_{l,h}(t)}{\bar{r}_{l,h} + \varepsilon},
+\end{equation}
+where $\bar{r}_{l,h} = \frac{1}{L}\sum_{t=0}^{L-1} r_{l,h}(t)$ and $\varepsilon = 10^{-12}$. Because $z_u$ is neither pooled nor decayed, it preserves sharp single-token peaks (attention sinks, punctuation, and local syntactic anchors) that govern fluent continuation perplexity.
+
+\textbf{2. Smooth Query-Decayed Span Importance ($z_s$).} Tokens near the end of the observation window carry stronger signal about the immediate generation target (such as a question or retrieval cue). We apply exponential query decay with fixed $\beta = 4.0$:
+\begin{equation}
+  \alpha_w = \frac{\exp\!\left(-\beta \cdot \frac{(W-1)-w}{\max(1, W-1)}\right)}{\sum_{u=0}^{W-1}\exp\!\left(-\beta \cdot \frac{(W-1)-u}{\max(1, W-1)}\right)}, \qquad
+  d_{l,h}(t) = \frac{1}{g}\sum_{q \in \mathcal{G}_h}\sum_{w=0}^{W-1}\alpha_w P^{(l)}_{q,w,t}.
+\end{equation}
+Following SnapKV~\cite{li2024snapkv}, we smooth $d_{l,h}$ with a boundary-normalized 5-token boxcar filter $\mathrm{Pool}_5(d)(t) = \frac{1}{|\mathcal{N}_5(t)|}\sum_{u \in \mathcal{N}_5(t)} d(u)$, where $\mathcal{N}_5(t) = [\max(0, t-2),\, \min(L-1, t+2)]$, to capture contiguous multi-token factual spans (e.g., multi-digit passkeys or named entities), and mean-normalize:
+\begin{equation}
+  p_{l,h}(t) = \mathrm{Pool}_5\!\big(d_{l,h}\big)(t), \qquad
+  z_s^{(l,h)}(t) = \frac{p_{l,h}(t)}{\bar{p}_{l,h} + \varepsilon},
+\end{equation}
+where $\bar{p}_{l,h} = \frac{1}{L}\sum_{t=0}^{L-1} p_{l,h}(t)$. Note that causal masking implies the final $W$ prompt tokens are visible to fewer than $W$ observation queries; we explicitly test causal-visibility renormalization in Section~\ref{sec:ablations} and show that omitting renormalization is empirically superior.
+
+\textbf{3. Cross-Layer Consensus ($c$) and Final Selection.} Let $l_{\text{mid}} = \lfloor N_L / 2 \rfloor$ denote the mid-depth donor layer. We form a single sequence-level consensus profile $c \in \mathbb{R}^L$ by equally weighting the global all-layer mean and the mid-depth donor mean:
+\begin{equation}
+  c(t) = \frac{1}{2}\left(\frac{1}{N_L H_{\text{kv}}}\sum_{l=0}^{N_L-1}\sum_{h=0}^{H_{\text{kv}}-1} z_s^{(l,h)}(t)\right)
+       + \frac{1}{2}\left(\frac{1}{H_{\text{kv}}}\sum_{h=0}^{H_{\text{kv}}-1} z_s^{(l_{\text{mid}},h)}(t)\right).
+\end{equation}
+Each layer and KV head then retains the top-$B$ token indices (sorted chronologically to preserve relative order) under the additive dual-scale score with fixed consensus weight $\lambda = 1.0$:
+\begin{equation}
+  s_{l,h}(t) = z_u^{(l,h)}(t) + \lambda\, c(t), \qquad
+  \mathcal{I}_{l,h} = \operatorname{sort}\!\Big(\operatorname{TopK}_{t \in \{0,\dots,L-1\}}\big(s_{l,h}(t),\, B\big)\Big).
+\end{equation}
+Unlike SnapKV, SpineKV requires no hard-coded recent-window or sink reservation: as verified in Section~\ref{sec:ablations}, 100.0\% of the last $W=16$ prompt tokens survive naturally at 5\% KV via $z_u$ and query-decayed $c(t)$, while remote factual spans are rescued across all layers by $c(t)$.
+
+\subsection{SDPA-Compatible $\mathcal{O}(WL)$ Observation Capture, Memory Scope, and Timing}
+
+Naively enabling \texttt{output\_attentions=True} forces eager attention and allocates $\mathcal{O}(N_L H_q L^2)$ GPU memory—over 6.5~GB on \texttt{Qwen2.5-1.5B} at $L=2300$, causing out-of-memory errors on 15~GB T4 GPUs. Instead, we register a lightweight wrapper around PyTorch SDPA (\texttt{sdpa\_obs}) that intercepts post-RoPE $(Q, K)$ inside each attention layer during prefill, slices only the final $W=16$ queries $Q_{\text{obs}} = Q_{[:, :, -W:, :]}$, expands the KV heads to $K_{\text{rep}} \in \mathbb{R}^{H_q \times L \times D}$, and computes exact causally masked attention probabilities
+\begin{equation}
+  P^{(l)} = \operatorname{softmax}\!\left(\frac{Q_{\text{obs}} K_{\text{rep}}^\top}{\sqrt{D}} + M_{\text{causal}}\right)
+\end{equation}
+in $\mathcal{O}(WL)$ memory (with additive causal mask $M_{\text{causal}} \in \{0, -\infty\}^{W \times L}$ computed in \texttt{bfloat16} matmul followed by \texttt{float32} softmax to match eager attention), while delegating the forward pass to native SDPA.
+
+\textbf{Peak prefill vs.\ decoding KV memory.} Because $c(t)$ aggregates $z_s$ across all layers including $l_{\text{mid}}$, SpineKV operates as a \emph{post-prefill} KV-cache compressor: peak KV memory during prefill equals Full-KV, after which the cache is compressed once to budget $B$ (10$\times$--20$\times$ smaller decoding KV footprint at 5\%--10\% KV) and autoregressive decoding proceeds with explicit RoPE \texttt{position\_ids}.
+
+\textbf{Runtime breakdown.} On \texttt{Qwen2.5-1.5B} at 20\% KV ($L \approx 2300$, Colab T4), our reference CPU NumPy implementation of SpineKV takes \textbf{34.8~ms} CPU policy time and \textbf{40.2~ms} end-to-end (policy + GPU gather + cache compaction) across all 28 layers—2.9$\times$ faster than \texttt{KeyDiff-SnapKV} (110.1~ms CPU / 115.2~ms end-to-end) and within 21.6~ms of \texttt{SnapKV} (13.6~ms / 18.6~ms), \texttt{H2O\_obs} (10.8~ms / 15.0~ms), \texttt{H2O+Rec} (10.6~ms / 15.2~ms), and \texttt{QD\_Pool5} (20.3~ms / 24.5~ms). Fusing the lightweight pooling and mean reductions on GPU would remove the host-device transfer overhead.
+
+\section{Zero-Shot Cross-Model Evaluation Protocol}
+
+We evaluate SpineKV without any model-specific retuning across three open-weight instruction models spanning two model families, tokenizers, and GQA configurations:
+\begin{itemize}
+  \item \textbf{\texttt{SmolLM2-360M-Instruct}}~\cite{allal2025smollm2} (32 layers, $H_q=15$, $H_{\text{kv}}=5$, $g=3$): discovery model, verified live at 25\% KV on short contexts ($L \approx 500$, 12 single-needle prompts + 12 non-repeating prose continuations).
+  \item \textbf{\texttt{Qwen2.5-0.5B-Instruct}}~\cite{qwen2024qwen25} (24 layers, $H_q=14$, $H_{\text{kv}}=2$, $g=7$): unseen family, tested zero-shot at 20\% KV on the same short-context ($L \approx 500$) 12-needle + 12-prose suite.
+  \item \textbf{\texttt{Qwen2.5-1.5B-Instruct}}~\cite{qwen2024qwen25} (28 layers, $H_q=12$, $H_{\text{kv}}=2$, $g=6$): unseen 4$\times$ larger scale tested zero-shot across a unified \textbf{20\%, 10\%, and 5\% KV sweep} on three real-document long-context benchmarks ($\sim$2.1K--2.4K tokens, all auto-downloaded from official SQuAD v1.1 dev Wikipedia articles~\cite{rajpurkar2016squad}):
+    \begin{enumerate}
+      \item \emph{3-Needle Retrieval} (RULER-style~\cite{hsieh2024ruler}, $n=12$, $\sim$2,300 tokens): three 6-digit passkeys embedded at 15\%, 50\%, and 82\% depth inside real Wikipedia prose; scored by fraction recalled (0--100\%) and All-3 Exact Match.
+      \item \emph{Multi-Document Wikipedia QA} ($n=20$, $\sim$2,100 tokens): one gold SQuAD paragraph placed at 15\%--80\% depth among real distractor Wikipedia articles; scored by normalized substring Exact Match (EM) and SQuAD Token F1.
+      \item \emph{Long-Context Wikipedia Perplexity} ($n=12$, 2,048-token real Wikipedia prefix + 128-token unseen continuation): scored across all three budgets (20\%, 10\%, 5\%) with an explicit 4D causal mask and verified \texttt{Full-KV} perplexity (8.459).
+    \end{enumerate}
+\end{itemize}
+
+\textbf{Baselines \& Statistics.} All compressed methods share identical uniform per-layer KV budgets $B = \max(64, \lfloor r \cdot L \rfloor)$ and $W=16$: \texttt{H2O\_obs} (observation-window uniform raw attention), \texttt{H2O+Rec} (observation-window H2O with an explicit $W$-token recent reserve), \texttt{SnapKV}~\cite{li2024snapkv} (5-token pooled uniform attention + $W$-token recent reserve), \texttt{KeyDiff-SnapKV} (0.7 pooled attention + 0.3 cosine key-anchor diversity~\cite{park2025keydiff} + $W$-token recent reserve), and \texttt{QD\_Pool5} ($\beta=4.0$ exponentially query-decayed 5-token pooled attention without reserve). Statistical significance is evaluated via \textbf{unclamped two-sided paired sign-flip permutation tests} over prompts—using exact $2^n$ enumeration for $n=12$ (Multi-Needle, WikiPPL) and 16,384 Monte Carlo permutations for $n=20$ (WikiQA)—so both positive and negative deltas receive exact two-sided $p$-values.
+
+\section{Extreme Compression Results: 91.7\% Multi-Needle Recall Where Layer-Local Baselines Collapse}
+
+\subsection{Short-Context Cross-Model Verification (360M \& 0.5B, $L \approx 500$)}
+
+Table~\ref{tab:short} summarizes the initial live end-to-end decoding tests on \texttt{SmolLM2-360M} (25\% KV) and unseen \texttt{Qwen2.5-0.5B} (20\% KV) at $L \approx 500$. SpineKV reaches \textbf{100.0\% (12/12)} Needle EM on both models, whereas H2O\_obs scores 0.0\% and SnapKV scores 41.7\% and 16.7\%. On unseen \texttt{Qwen2.5-0.5B}, SpineKV also achieves the \textbf{lowest prose perplexity of every compressed method} (76.123 vs.\ 77.375 H2O\_obs, 78.725 QD\_Pool5, and 79.094 SnapKV).
+
+\begin{table}[!htbp]
+\centering
+\caption{Live short-context verification ($L \approx 500$) on \texttt{SmolLM2-360M-Instruct} (25\% KV) and unseen \texttt{Qwen2.5-0.5B-Instruct} (20\% KV) across 12 needle prompts and 12 non-repeating prose continuations. Bold denotes best compressed method.}
+\label{tab:short}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{2}{c}{\textbf{SmolLM2-360M (25\% KV)}} & \multicolumn{2}{c}{\textbf{Qwen2.5-0.5B (20\% KV)}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+\textbf{Method} & \textbf{Needle EM} $\uparrow$ & \textbf{Prose PPL} $\downarrow$ & \textbf{Needle EM} $\uparrow$ & \textbf{Prose PPL} $\downarrow$ \\
+\midrule
+Full-KV (Reference) & 100.0\% (12/12) & 49.334 & 100.0\% (12/12) & 56.025 \\
+\midrule
+H2O\_obs & 0.0\% (0/12) & \textbf{57.562} & 0.0\% (0/12) & 77.375 \\
+SnapKV & 41.7\% (5/12) & 59.624 & 16.7\% (2/12) & 79.094 \\
+QD\_Pool5 & 41.7\% (5/12) & 58.378 & 58.3\% (7/12) & 78.725 \\
+\textbf{SpineKV (Ours)} & \textbf{100.0\% (12/12)} & 59.260 & \textbf{100.0\% (12/12)} & \textbf{76.123} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Unified Long-Context Sweep on Unseen Qwen2.5-1.5B (20\%, 10\%, and 5\% KV)}
+
+Figure~\ref{fig:curve} and Table~\ref{tab:long} present the unified long-context sweep on unseen \texttt{Qwen2.5-1.5B-Instruct} across 20\% ($\sim$460 tokens), 10\% ($\sim$230 tokens), and 5\% ($\sim$115 tokens) KV budgets at $\sim$2.1K--2.4K tokens, and Table~\ref{tab:sig} reports unclamped two-sided paired sign-flip tests across all five metrics.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{fig1_compression_curve.pdf}
+  \caption{Unified compression sweep on unseen \texttt{Qwen2.5-1.5B-Instruct} ($\sim$2.3K tokens). (a)~At 5\% KV (20$\times$ compression), H2O\_obs, H2O+Rec, SnapKV, and KeyDiff-SnapKV all collapse to 0.0\% All-3 Exact Match, while SpineKV retains 75.0\% All-3 EM (91.7\% recall). (b)~Direct 3-needle recall comparison at 10\% and 5\% KV.}
+  \label{fig:curve}
+\end{figure}
+
+\begin{table}[!htbp]
+\centering
+\caption{Unified long-context evaluation on unseen \texttt{Qwen2.5-1.5B-Instruct} ($\sim$2.1K--2.4K tokens) across 20\%, 10\%, and 5\% KV budgets with verified 4D causal Wiki PPL across all budgets. Bold denotes best compressed method per budget.}
+\label{tab:long}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llccccc}
+\toprule
+\textbf{KV Budget} & \textbf{Method} & \textbf{3-Needle Rec} $\uparrow$ & \textbf{All-3 EM} $\uparrow$ & \textbf{WikiQA EM} $\uparrow$ & \textbf{WikiQA F1} $\uparrow$ & \textbf{Wiki PPL} $\downarrow$ \\
+\midrule
+100\% & Full-KV (Reference) & 100.0\% & 100.0\% & 70.0\% & 24.0\% & 8.459 \\
+\midrule
+20\% ($\sim$460 tok) & H2O\_obs & 55.6\% & 16.7\% & 65.0\% & 22.0\% & 8.488 \\
+ & H2O+Rec & 55.6\% & 16.7\% & 65.0\% & 22.0\% & 8.476 \\
+ & SnapKV & 94.4\% & 83.3\% & 65.0\% & 22.5\% & 8.496 \\
+ & KeyDiff-SnapKV & 94.4\% & 83.3\% & 65.0\% & 22.5\% & 8.517 \\
+ & QD\_Pool5 & 91.7\% & 75.0\% & \textbf{70.0\%} & \textbf{23.0\%} & \textbf{8.435} \\
+ & \textbf{SpineKV (Ours)} & \textbf{100.0\%} & \textbf{100.0\%} & 65.0\% & 22.3\% & 8.497 \\
+\midrule
+10\% ($\sim$230 tok) & H2O\_obs & 2.8\% & 0.0\% & 65.0\% & 21.0\% & 8.542 \\
+ & H2O+Rec & 2.8\% & 0.0\% & 65.0\% & 21.9\% & 8.538 \\
+ & SnapKV & 72.2\% & 41.7\% & \textbf{70.0\%} & 23.9\% & 8.545 \\
+ & KeyDiff-SnapKV & 83.3\% & 66.7\% & 65.0\% & 22.7\% & 8.547 \\
+ & QD\_Pool5 & 80.6\% & 50.0\% & 65.0\% & \textbf{24.3\%} & \textbf{8.499} \\
+ & \textbf{SpineKV (Ours)} & \textbf{100.0\%} & \textbf{100.0\%} & 65.0\% & 22.1\% & 8.509 \\
+\midrule
+5\% ($\sim$115 tok) & H2O\_obs & 0.0\% & 0.0\% & 60.0\% & 22.4\% & 8.616 \\
+ & H2O+Rec & 0.0\% & 0.0\% & 60.0\% & 23.9\% & \textbf{8.587} \\
+ & SnapKV & 13.9\% & 0.0\% & 65.0\% & 24.3\% & 8.653 \\
+ & KeyDiff-SnapKV & 13.9\% & 0.0\% & 65.0\% & 25.1\% & 8.632 \\
+ & QD\_Pool5 & 55.6\% & 25.0\% & \textbf{70.0\%} & \textbf{26.0\%} & 8.645 \\
+ & \textbf{SpineKV (Ours)} & \textbf{91.7\%} & \textbf{75.0\%} & 60.0\% & 22.0\% & 8.633 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+Key empirical findings from Tables~\ref{tab:long} and~\ref{tab:sig}:
+\begin{itemize}
+  \item \textbf{At 20\% KV (5$\times$ compression):} SpineKV is the only compressed method reaching 100.0\% 3-Needle Recall and All-3 EM, significantly outperforming H2O\_obs and H2O+Rec ($+83.3\%$ All-3 EM, $p=0.0020$), while gains over SnapKV, KeyDiff-SnapKV, and QD\_Pool5 ($+16.7\%$ to $+25.0\%$ All-3 EM) are not statistically significant at $n=12$ ($p=0.2500$--$0.5000$). Notably, QD\_Pool5 achieves significantly lower Wiki NLL than SpineKV at 20\% KV ($-0.0073$ NLL, $p=0.0020$; PPL 8.435 vs.\ 8.497).
+  \item \textbf{At 10\% KV (10$\times$ compression):} SpineKV again matches Full-KV (\textbf{100.0\%} Recall and All-3 EM), achieving statistically significant gains over H2O\_obs and H2O+Rec ($+100.0\%$ All-3 EM, $p=0.0005$), SnapKV ($+58.3\%$ All-3 EM, $p=0.0156$), and QD\_Pool5 ($+50.0\%$ All-3 EM, $p=0.0312$). Against the strongest 10\% baseline, KeyDiff-SnapKV (83.3\% Rec / 66.7\% All-3 EM), the $+16.7\%$ Recall / $+33.3\%$ All-3 EM advantage has two-sided $p=0.1250$ (4 discordant pairs out of 12). Wiki PPL (8.509) remains within $+0.050$ of Full-KV (8.459).
+  \item \textbf{At 5\% KV (20$\times$ compression):} Layer-local baselines collapse—H2O\_obs and H2O+Rec drop to 0.0\% recall, while SnapKV and KeyDiff-SnapKV drop to 13.9\% recall and 0.0\% All-3 EM. SpineKV preserves \textbf{91.7\% recall and 75.0\% All-3 EM}, yielding statistically significant two-sided gains against \emph{every} baseline on both Recall and All-3 EM ($p=0.0005$ / $p=0.0039$ vs.\ H2O\_obs, H2O+Rec, SnapKV, and KeyDiff-SnapKV; $p=0.0078$ / $p=0.0312$ vs.\ QD\_Pool5), while keeping Wiki PPL (8.633) statistically indistinguishable from all baselines ($p \in [0.528, 0.976]$).
+  \item \textbf{Explicit WikiQA Trade-Off:} At 5\% KV, SpineKV trails pooled layer-local baselines on Multi-Document WikiQA (60.0\% EM / 22.0\% F1 vs.\ 65.0\%--70.0\% EM and 24.3\%--26.0\% F1 for SnapKV, KeyDiff-SnapKV, and QD\_Pool5; $-5.0\%$ to $-10.0\%$ EM and $-2.3\%$ to $-4.0\%$ F1). Although individual paired differences do not reach $p < 0.05$ at $n=20$ (two-sided $p \in [0.090, 1.000]$), the directional drop is consistent across all pooled baselines and reflects a real capacity trade-off.
+\end{itemize}
+
+\begin{table}[!htbp]
+\centering
+\caption{Unclamped two-sided paired sign-flip tests for \texttt{SpineKV} vs.\ each baseline on \texttt{Qwen2.5-1.5B-Instruct} (exact $2^{12}$ enumeration for Multi-Needle and Wiki NLL; 16,384 Monte Carlo permutations for WikiQA). Sign convention: positive values always favor \texttt{SpineKV}; for Wiki NLL, $\Delta\text{NLL} = \text{NLL}_{\text{baseline}} - \text{NLL}_{\text{SpineKV}}$ (positive = lower/better NLL for SpineKV).}
+\label{tab:sig}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llccccc}
+\toprule
+\textbf{Budget} & \textbf{SpineKV vs.\ Baseline} & \textbf{3-Needle Rec} & \textbf{All-3 EM} & \textbf{WikiQA EM} & \textbf{WikiQA F1} & \textbf{Wiki NLL} \\
+\midrule
+20\% & vs.\ H2O\_obs & $+44.4\%$ ($p=.0020$) & $+83.3\%$ ($p=.0020$) & $+0.0\%$ ($p=1.000$) & $+0.3\%$ ($p=1.000$) & $-0.0010$ ($p=.6372$) \\
+ & vs.\ H2O+Rec & $+44.4\%$ ($p=.0020$) & $+83.3\%$ ($p=.0020$) & $+0.0\%$ ($p=1.000$) & $+0.3\%$ ($p=1.000$) & $-0.0025$ ($p=.1938$) \\
+ & vs.\ SnapKV & $+5.6\%$ ($p=.5000$) & $+16.7\%$ ($p=.5000$) & $+0.0\%$ ($p=1.000$) & $-0.2\%$ ($p=.5081$) & $-0.0002$ ($p=.9360$) \\
+ & vs.\ KeyDiff-SnapKV & $+5.6\%$ ($p=.5000$) & $+16.7\%$ ($p=.5000$) & $+0.0\%$ ($p=1.000$) & $-0.2\%$ ($p=.5081$) & $+0.0023$ ($p=.4595$) \\
+ & vs.\ QD\_Pool5 & $+8.3\%$ ($p=.2500$) & $+25.0\%$ ($p=.2500$) & $-5.0\%$ ($p=1.000$) & $-0.7\%$ ($p=.6226$) & $-0.0073$ ($p=.0020$) \\
+\midrule
+10\% & vs.\ H2O\_obs & $+97.2\%$ ($p=.0005$) & $+100.0\%$ ($p=.0005$) & $+0.0\%$ ($p=1.000$) & $+1.1\%$ ($p=.9683$) & $+0.0038$ ($p=.0845$) \\
+ & vs.\ H2O+Rec & $+97.2\%$ ($p=.0005$) & $+100.0\%$ ($p=.0005$) & $+0.0\%$ ($p=1.000$) & $+0.2\%$ ($p=.9520$) & $+0.0033$ ($p=.1118$) \\
+ & vs.\ SnapKV & $+27.8\%$ ($p=.0156$) & $+58.3\%$ ($p=.0156$) & $-5.0\%$ ($p=1.000$) & $-1.8\%$ ($p=.5307$) & $+0.0042$ ($p=.3945$) \\
+ & vs.\ KeyDiff-SnapKV & $+16.7\%$ ($p=.1250$) & $+33.3\%$ ($p=.1250$) & $+0.0\%$ ($p=1.000$) & $-0.6\%$ ($p=.5919$) & $+0.0044$ ($p=.2334$) \\
+ & vs.\ QD\_Pool5 & $+19.4\%$ ($p=.0312$) & $+50.0\%$ ($p=.0312$) & $+0.0\%$ ($p=1.000$) & $-2.2\%$ ($p=.1066$) & $-0.0012$ ($p=.7583$) \\
+\midrule
+5\% & vs.\ H2O\_obs & $+91.7\%$ ($p=.0005$) & $+75.0\%$ ($p=.0039$) & $+0.0\%$ ($p=1.000$) & $-0.5\%$ ($p=.7979$) & $-0.0020$ ($p=.7954$) \\
+ & vs.\ H2O+Rec & $+91.7\%$ ($p=.0005$) & $+75.0\%$ ($p=.0039$) & $+0.0\%$ ($p=1.000$) & $-1.9\%$ ($p=.2899$) & $-0.0054$ ($p=.5283$) \\
+ & vs.\ SnapKV & $+77.8\%$ ($p=.0005$) & $+75.0\%$ ($p=.0039$) & $-5.0\%$ ($p=1.000$) & $-2.3\%$ ($p=.1974$) & $+0.0023$ ($p=.5659$) \\
+ & vs.\ KeyDiff-SnapKV & $+77.8\%$ ($p=.0005$) & $+75.0\%$ ($p=.0039$) & $-5.0\%$ ($p=1.000$) & $-3.2\%$ ($p=.0900$) & $-0.0001$ ($p=.9756$) \\
+ & vs.\ QD\_Pool5 & $+36.1\%$ ($p=.0078$) & $+50.0\%$ ($p=.0312$) & $-10.0\%$ ($p=.5012$) & $-4.0\%$ ($p=.1943$) & $+0.0013$ ($p=.8120$) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{fig2_cross_model.pdf}
+  \caption{Zero-shot transfer across three models, two families (\texttt{SmolLM2-360M} and \texttt{Qwen2.5-0.5B/1.5B}), two context regimes ($L \approx 500$ vs.\ $\sim$2.3K tokens), and three KV budgets. No constants were adjusted after discovery on \texttt{SmolLM2-360M}.}
+  \label{fig:cross}
+\end{figure}
+
+\section{Single-Factor Ablations and Mechanistic Diagnostics at 5\% KV}
+\label{sec:ablations}
+
+To isolate the exact contribution of each component without confounding factors, Table~\ref{tab:abl} and Figure~\ref{fig:abl} evaluate four single-factor ablations of SpineKV directly on \texttt{Qwen2.5-1.5B-Instruct} at the 5\% KV stress regime ($\sim$115 tokens):
+
+\begin{table}[!htbp]
+\centering
+\caption{Unconfounded single-factor ablations of \texttt{SpineKV} at 5\% KV ($\sim$115 tokens) on \texttt{Qwen2.5-1.5B-Instruct}. Each row changes exactly one mechanism relative to \texttt{SpineKV}.}
+\label{tab:abl}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llccccc}
+\toprule
+\textbf{Variant} & \textbf{Single Factor Changed} & \textbf{3-Needle Rec} $\uparrow$ & \textbf{All-3 EM} $\uparrow$ & \textbf{WikiQA EM} $\uparrow$ & \textbf{WikiQA F1} $\uparrow$ & \textbf{Wiki PPL} $\downarrow$ \\
+\midrule
+\textbf{SpineKV (Full)} & $z_u + 1.0 \cdot c$ (unpooled local + donor consensus) & 91.7\% & 75.0\% & 60.0\% & 22.0\% & 8.633 \\
+\midrule
+\texttt{ab\_no\_donor} & Remove mid-depth donor ($c$ = all-layer mean only) & 80.6\% & 41.7\% & 65.0\% & 23.5\% & 8.651 \\
+\texttt{ab\_lam05} & Halve consensus weight ($\lambda = 0.5$ vs.\ $1.0$) & 72.2\% & 33.3\% & 60.0\% & 22.6\% & \textbf{8.616} \\
+\texttt{ab\_causal\_renorm} & Renormalize by causal visibility count ($W-w$) & 88.9\% & 66.7\% & 60.0\% & 22.1\% & 8.651 \\
+\texttt{ab\_pool\_local} & Pool local term $z_u$ with $\mathrm{Pool}_5$ & \textbf{94.4\%} & \textbf{83.3\%} & \textbf{65.0\%} & \textbf{24.4\%} & 8.703 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{fig3_ablations_5pct.pdf}
+  \caption{Single-factor ablations at 5\% KV on \texttt{Qwen2.5-1.5B-Instruct}. (a)~Removing the mid-depth donor or halving $\lambda$ cuts All-3 EM by 33.3--41.7 percentage points. (b)~Pooling the local term (\texttt{ab\_pool\_local}) boosts retrieval and WikiQA at a measurable $+0.070$ Wikipedia perplexity cost.}
+  \label{fig:abl}
+\end{figure}
+
+Four mechanistic insights emerge from Table~\ref{tab:abl} and our systems diagnostics:
+\begin{enumerate}
+  \item \textbf{Mid-depth donor and consensus weight are load-bearing for retrieval.} Removing the mid-depth donor (\texttt{ab\_no\_donor}) drops 5\% All-3 EM by 33.3 points (75.0\% $\to$ 41.7\%) and Recall by 11.1 points (91.7\% $\to$ 80.6\%), while recovering $+5.0\%$ WikiQA EM and $+1.5\%$ F1. Halving consensus weight to $\lambda=0.5$ (\texttt{ab\_lam05}) drops All-3 EM by 41.7 points (75.0\% $\to$ 33.3\%) while improving Wiki PPL slightly (8.616 vs.\ 8.633).
+  \item \textbf{Unpooled $z_u$ governs the fluency vs.\ span-retrieval Pareto frontier.} Replacing unpooled $z_u$ with 5-token pooled local scoring (\texttt{ab\_pool\_local}) actually \emph{improves} 5\% Multi-Needle (94.4\% Rec / 83.3\% All-3 EM) and eliminates much of the WikiQA gap (65.0\% EM / 24.4\% F1), but degrades Wikipedia perplexity by $+0.070$ (8.703 vs.\ 8.633)—worse than every other method in Table~\ref{tab:long}. This mirrors our earlier short-context \texttt{Qwen2.5-0.5B} finding and explains the dual-scale role of unpooled $z_u$: keeping the local term sharp protects single-token syntactic anchors and perplexity, whereas pooling the local term favors contiguous span recall and extractive QA at a measurable fluency cost.
+  \item \textbf{Omitting causal visibility renormalization is empirically beneficial.} Renormalizing scores by the number of observation queries that can causally attend to each recent token (\texttt{ab\_causal\_renorm}) lowers 5\% Multi-Needle Recall (88.9\% vs.\ 91.7\%), All-3 EM (66.7\% vs.\ 75.0\%), and Wiki PPL (8.651 vs.\ 8.633) without improving WikiQA.
+  \item \textbf{Reserve-free recent-window survival is 100.0\%.} Across all 5\% KV Multi-Needle prompts, \texttt{SpineKV}, \texttt{ab\_causal\_renorm}, and \texttt{QD\_Pool5} naturally retain \textbf{100.0\%} of the final $W=16$ prompt tokens without hard-coded reserves (compared to 97.3\% for \texttt{H2O\_obs}).
+\end{enumerate}
+
+\section{Limitations, Trade-Offs, and Reproducibility}
+
+To maintain strict empirical scope, we highlight four concrete limitations:
+\begin{itemize}
+  \item \textbf{Extreme-budget WikiQA trade-off.} At 5\% KV ($\sim$115 tokens), SpineKV trails pooled layer-local baselines by 5.0--10.0 WikiQA EM points and 2.3--4.0 F1 points (60.0\% EM / 22.0\% F1 vs.\ 65.0\%--70.0\% EM / 24.3\%--26.0\% F1; two-sided $p \in [0.090, 1.000]$ at $n=20$). Broadcasting a single consensus vector $c(t)$ prioritizes shared retrieval anchors over head-specific contextual diversity. Our \texttt{ab\_pool\_local} and \texttt{ab\_no\_donor} ablations suggest that an adaptive consensus weight—or selecting pooled vs.\ unpooled local scoring per task regime—is a promising next step.
+  \item \textbf{Context length, benchmarks, and model scale.} All long-context runs executed on a single free 15~GB T4 GPU up to $\sim$2.4K tokens on models up to 1.5B parameters. Validating SpineKV at 8K--32K tokens on LongBench~\cite{bai2024longbench} and 7B--8B backbones (e.g., Llama-3.1-8B, Qwen2.5-7B), as well as composing SpineKV with non-uniform budget allocators such as PyramidKV~\cite{cai2024pyramidkv}, Ada-KV~\cite{feng2024adakv}, or CAKE~\cite{qin2025cake}, remains future work.
+  \item \textbf{Sample sizes.} Long-context suites used $n=12$ (Multi-Needle, WikiPPL) and $n=20$ (WikiQA) prompts. While 5\% KV multi-needle gains are statistically significant against every baseline (two-sided $p \le 0.0312$ on All-3 EM and $p \le 0.0078$ on Recall), larger suites are required to resolve subtle differences on extractive QA and moderate-budget (20\% KV) retrieval.
+  \item \textbf{Post-prefill peak memory requirement.} Computing $c(t)$ across all layers requires completing prefill before eviction, so peak prefill KV memory matches Full-KV; memory savings (10$\times$--20$\times$) apply strictly to post-prefill decoding. Streaming or chunked prefill systems would require a causal forward-only variant donating only from earlier layers $l' \le l$.
+\end{itemize}
+
+\textbf{Reproducibility.} All code—including the standalone \texttt{SpineKV} policy, the SDPA-compatible \texttt{sdpa\_obs} $\mathcal{O}(WL)$ wrapper, and one-click Colab scripts (\texttt{eval\_v2\_rebuttal.py}, \texttt{live\_kv\_eval\_ac1p.py}) that auto-download ungated models and SQuAD v1.1 dev articles—is released under the Apache-2.0 license in the companion repository.
+
+{\sloppy\begin{thebibliography}{12}
+
+\bibitem{zhang2023h2o}
+Z.~Zhang, Y.~Sheng, T.~Zhou, T.~Chen, L.~Zheng, R.~Cai, Z.~Song, Y.~Tian, C.~R\'e, C.~Barrett, Z.~Wang, and B.~Chen.
+\newblock H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{li2024snapkv}
+Y.~Li, Y.~Huang, B.~Yang, B.~Venkitesh, A.~Locatelli, H.~Ye, T.~Cai, P.~Lewis, and D.~Chen.
+\newblock SnapKV: LLM Knows What You are Looking for Before Generation.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024.
+
+\bibitem{xiao2024streamingllm}
+G.~Xiao, Y.~Tian, B.~Chen, S.~Han, and M.~Lewis.
+\newblock Efficient Streaming Language Models with Attention Sinks.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2024.
+
+\bibitem{cai2024pyramidkv}
+Z.~Cai, Y.~Zhang, B.~Gao, Y.~Liu, T.~Liu, K.~Lu, W.~Xiong, Y.~Dong, B.~Chang, J.~Hu, and W.~Xiao.
+\newblock PyramidKV: Dynamic KV Cache Compression based on Pyramidal Information Funneling.
+\newblock \emph{arXiv preprint arXiv:2406.02069}, 2024.
+
+\bibitem{park2025keydiff}
+J.~Park, D.~Jones, M.~J.~Morse, R.~Goel, M.~Lee, and C.~Lott.
+\newblock KeyDiff: Key Similarity-Based KV Cache Eviction for Long-Context LLM Inference in Resource-Constrained Environments.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2025. \emph{arXiv:2504.15364}.
+
+\bibitem{feng2024adakv}
+Y.~Feng, J.~Lv, Y.~Cao, X.~Xie, and S.~K.~Zhou.
+\newblock Ada-KV: Optimizing KV Cache Eviction by Adaptive Budget Allocation for Efficient LLM Inference.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2025. \emph{arXiv:2407.11550}.
+
+\bibitem{qin2025cake}
+Z.~Qin, Y.~Cao, M.~Lin, W.~Hu, S.~Fan, K.~Cheng, W.~Lin, and J.~Li.
+\newblock CAKE: Cascading and Adaptive KV Cache Eviction with Layer Preferences.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2025. \emph{arXiv:2503.12491}.
+
+\bibitem{hsieh2024ruler}
+C.-P.~Hsieh, S.~Sun, S.~Kriman, S.~Acharya, D.~Rekesh, F.~Jia, Y.~Zhang, and B.~Ginsburg.
+\newblock RULER: What's the Real Context Size of Your Long-Context Language Models?
+\newblock In \emph{Conference on Language Modeling (COLM)}, 2024.
+
+\bibitem{bai2024longbench}
+Y.~Bai, X.~Lv, J.~Zhang, H.~Lyu, J.~Tang, Z.~Huang, Z.~Du, X.~Liu, A.~Zeng, L.~Hou, Y.~Dong, J.~Tang, and J.~Li.
+\newblock LongBench: A Bilingual, Multitask Benchmark for Long Context Understanding.
+\newblock In \emph{Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (ACL)}, pages 3119--3137, 2024.
+
+\bibitem{rajpurkar2016squad}
+P.~Rajpurkar, J.~Zhang, K.~Lopyrev, and P.~Liang.
+\newblock SQuAD: 100,000+ Questions for Machine Comprehension of Text.
+\newblock In \emph{Proceedings of EMNLP}, 2016.
+
+\bibitem{qwen2024qwen25}
+Qwen Team.
+\newblock Qwen2.5 Technical Report.
+\newblock \emph{arXiv preprint arXiv:2412.15115}, 2024.
+
+\bibitem{allal2025smollm2}
+L.~B.~Allal, A.~Lozhkov, E.~Bakouch, G.~M.~Bl\'azquez, G.~Penedo, L.~Tunstall, A.~Marafioti, H.~Kydl\'i\v{c}ek, A.~P.~Lajar\'in, V.~Srivastav, J.~Lochner, C.~Fahlgren, X.-S.~Nguyen, C.~Fourrier, B.~Burtenshaw, H.~Larcher, H.~Zhao, C.~Zakka, M.~Morlon, C.~Raffel, L.~von~Werra, and T.~Wolf.
+\newblock SmolLM2: When Smol Goes Big --- Data-Centric Training of a Small Language Model.
+\newblock \emph{arXiv preprint arXiv:2502.02737}, 2025.
+
+\end{thebibliography}}
+
+\end{document}
