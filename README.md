@@ -1,3 +1,4 @@
+[[https://zenodo.org/badge/github/1502018490.svg]](https://doi.org/10.5281/zenodo.25389135)
 # SpineKV: Cross-Layer Consensus KV-Cache Eviction Under Extreme Compression
 
 **SpineKV** (candidate identifier `AC1P`) is a training-free, post-prefill KV-cache eviction policy with fixed constants (`W=16, beta=4.0, k=5, lambda=1.0`) designed for extreme compression regimes (**5%–10% KV budget**, i.e., **10×–20×** post-prefill decoding KV memory reduction).
